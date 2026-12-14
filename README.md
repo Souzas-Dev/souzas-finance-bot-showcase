@@ -1,86 +1,93 @@
-# Souzas Finance Bot — vitrine do projeto
+# Souzas Finance Bot
 
-Bot de finanças pessoais no Telegram, desenvolvido em Python com arquitetura serverless na AWS.
+Bot de finanças pessoais no Telegram, rodando serverless na AWS. Registro de receitas e despesas por conversa guiada, com orçamentos, relatórios e exportação — construído como produto real, em piloto por convite, com dados financeiros de usuários reais. Por isso o código é privado e este repositório é a vitrine técnica do projeto.
 
-Este repositório é uma **vitrine técnica**. Ele explica a arquitetura, o fluxo de dados e as decisões de segurança do projeto. **O código-fonte fica em um repositório privado**, porque o bot está em piloto por convite e lida com dados financeiros de usuários.
-
-> **Status:** em desenvolvimento · piloto por convite · iniciado em outubro de 2026
->
-> Projeto individual da marca pessoal **Souzas Dev**, desenvolvido com apoio de IA no planejamento, no código e na documentação.
-
----
+**Status:** v1.10.1 em produção (piloto por convite) · 320 testes automatizados · 99,33% de cobertura
 
 ## O que o bot faz
 
-- Registra receitas e despesas pelo Telegram, sempre com confirmação antes de gravar.
-- Mostra saldo, extrato e resumo do período.
-- Mantém os dados de cada usuário separados dos dados dos outros.
+- **Registro guiado** de receitas e despesas, com confirmação antes de gravar
+- **Saldo inicial** e acompanhamento de saldo por período
+- **Orçamentos** por categoria, com acompanhamento do consumido
+- **Relatórios e resumos** do período direto na conversa
+- **Exportação CSV** dos lançamentos, com proteção contra CSV injection
+- **Cadastro por convite** de uso único, com expiração
+- **Exclusão de conta e dados** pelo próprio usuário
+- **Analytics opcional (opt-in)**, agregado e com k-anonimato — nenhum dado financeiro individual é exposto
 
 ## Arquitetura
 
 ```mermaid
 flowchart LR
-    U["Usuário<br/>(conversa privada no Telegram)"] -->|mensagem| T["Telegram Bot API"]
-    T -->|webhook HTTPS| L["AWS Lambda<br/>(Python)"]
-    L --> V{"4 validações<br/>da requisição"}
-    V -->|reprovada| X["Requisição descartada"]
-    V -->|aprovada| D[("Amazon DynamoDB<br/>dados isolados por usuário")]
-    S["SSM Parameter Store<br/>(segredos)"] -.->|lidos pela função| L
-    L -.->|logs e métricas| C["Amazon CloudWatch<br/>(alarmes)"]
-    L -->|resposta| T
+    U[Usuário no Telegram] -->|webhook HTTPS| F[Lambda Function URL]
+    F --> L[AWS Lambda<br/>Python]
+    L --> D[(DynamoDB<br/>single-table + PITR)]
+    L --> S[SSM Parameter Store<br/>SecureString]
+    L --> C[CloudWatch Logs<br/>+ alarmes]
+    C --> N[SNS<br/>notificação de alarme]
+    CT[CloudTrail] -.auditoria.-> L
 ```
 
-| Serviço | Papel no projeto |
-|---|---|
-| **AWS Lambda** | Executa a lógica do bot em Python. Só roda quando chega uma mensagem, sem servidor ligado o tempo todo. |
-| **Amazon DynamoDB** | Guarda lançamentos e totais. Cada registro pertence a um usuário, e as consultas são sempre feitas pelo usuário da conversa. |
-| **SSM Parameter Store** | Guarda os segredos (token do bot e segredo do webhook) fora do código. |
-| **AWS IAM** | Dá à função só as permissões que ela usa, na tabela que ela usa. |
-| **Amazon CloudWatch** | Recebe logs e métricas da função e dispara alarmes. |
+- **Sem servidor para administrar:** webhook do Telegram chama a Function URL, a Lambda processa e responde. Custo proporcional ao uso para o volume do piloto.
+- **DynamoDB single-table:** usuário, lançamentos, totais, orçamentos, convites e estado do fluxo guiado na mesma tabela, com isolamento por usuário na chave de partição e backup contínuo (PITR).
+- **Segredos fora do código:** token do bot e segredo do webhook no SSM Parameter Store (SecureString).
+- **Observabilidade:** logs no CloudWatch, alarmes com notificação via SNS e CloudTrail auditando a conta.
+- **Infraestrutura como código em evolução:** template AWS SAM versionado no repositório privado (ambiente de staging); a produção ainda é operada com deploy manual autorizado e rollback documentado por release.
 
-## O caminho de uma mensagem
+## Fluxo de uma mensagem
 
-1. O usuário envia uma mensagem ao bot em uma conversa privada.
-2. O Telegram entrega a mensagem por **webhook** à função Lambda.
-3. Antes de qualquer acesso aos dados, a requisição passa por **4 validações**:
-   1. **Token secreto do webhook**: confirma que a chamada veio do Telegram.
-   2. **Método HTTP**: só aceita o método esperado.
-   3. **JSON válido**: descarta corpos malformados.
-   4. **Conversa privada do próprio usuário**: ignora grupos e conversas de terceiros.
-4. Se a mensagem for um lançamento, o bot pede **confirmação**. Nada é gravado sem ela.
-5. Confirmado o lançamento, o registro e os totais acumulados são atualizados **em uma única transação** no DynamoDB, para que nunca fiquem diferentes entre si.
+Toda requisição que chega no webhook passa por quatro validações antes de qualquer processamento:
+
+1. **Método POST** — qualquer outro método é rejeitado.
+2. **Secret token do webhook** comparado em tempo constante (`hmac.compare_digest`).
+3. **JSON válido** — payload malformado não chega à lógica de negócio.
+4. **Chat privado** — só processa se `chat_id == user_id`; o bot não opera em grupos.
+
+Depois disso, o comando é roteado para a camada de serviços (contas, lançamentos, relatórios, analytics) e a escrita acontece via repositório DynamoDB.
 
 ## Decisões de segurança
 
-| Decisão | Por quê |
+| Risco | Decisão |
 |---|---|
-| Validar a requisição antes de tocar nos dados | Uma chamada falsa ou malformada é descartada sem acessar o banco. |
-| Segredos no SSM Parameter Store | Nenhum token fica no código, no repositório ou em logs. |
-| IAM com privilégio mínimo | Se a função for mal utilizada, o estrago fica limitado às ações e à tabela que ela realmente precisa. |
-| Dados isolados por usuário | Um usuário nunca consulta ou altera lançamentos de outro. |
-| Confirmação antes de gravar | Evita lançamentos acidentais. |
-| Escrita transacional | Registro e totais são gravados juntos ou não são gravados. |
-| Repositório do código privado | O bot está em piloto e trata dados financeiros pessoais. |
+| Webhook forjado | Secret token validado em tempo constante antes do parse de negócio |
+| Vazamento entre usuários | Isolamento por chave de partição; toda leitura/escrita é escopada ao usuário |
+| Segredo no código | SSM SecureString; nenhum token ou credencial no repositório |
+| Lançamento duplicado em reentrega do Telegram | Idempotência: a chave do lançamento deriva do `message_id` e a gravação usa condição de não-existência, em transação com a atualização dos totais |
+| Concorrência (cliques repetidos, fluxos simultâneos) | Escritas condicionais, controle otimista de versão na reconstrução de totais e cooldown atômico na exportação |
+| Convite reutilizado ou vazado | Token de convite de uso único, armazenado apenas como hash SHA-256, com expiração |
+| CSV injection na exportação | Neutralização de células conforme recomendação OWASP |
+| Erro interno vazando detalhe | Usuário só recebe mensagens de erro de entrada; logs registram apenas o tipo do erro, sem dados financeiros |
+| Analytics identificando alguém | Opt-in, agregação com k-anonimato (grupos menores que 5 são suprimidos) |
+| Direito de exclusão | Exclusão de conta e dados pelo próprio usuário, com aviso transparente sobre a retenção do backup (PITR) |
 
-## Qualidade e operação
+## Engenharia
 
-- **Testes automatizados** executados a cada alteração na **CI do GitHub Actions**.
-- **Alarmes no Amazon CloudWatch** para monitorar a função.
-- **Deploy por versões publicadas da função**, o que permite voltar a uma versão anterior (rollback).
-- Fluxo de trabalho com Issues, branches e Pull Requests, e commits no padrão Conventional Commits.
+- **Dinheiro sem float:** valores em centavos inteiros, parse com `Decimal`, formato brasileiro e teto de valor por lançamento.
+- **Testes:** 320 testes (unitários e de integração com moto, exercitando transações e condições reais do DynamoDB), cobertura de 99,33% com mínimo de 90% travado na configuração do projeto.
+- **Qualidade e supply chain:** ruff, cfn-lint, pip-audit, Dependabot, dependências pinadas (inclusive transitivas) e hook pre-push bloqueando push direto na `main`.
+- **CI/CD:** GitHub Actions para testes e deploy da Lambda.
+- **Ambiente de desenvolvimento:** Docker com imagem pinada por digest e usuário não-root; compose endurecido (sem rede, `cap_drop: ALL`, `no-new-privileges`) com credenciais fictícias de teste.
+- **Documentação:** arquitetura, deploy, rollback e operação documentados no repositório privado; changelog por release com versão da Lambda e procedimento de rollback.
 
-## Tecnologias
+## Decisões e trade-offs
 
-Python · AWS Lambda · Amazon DynamoDB · AWS IAM · SSM Parameter Store · Amazon CloudWatch · Telegram Bot API · GitHub Actions
+- **Single-table no DynamoDB** em vez de tabelas por entidade: os padrões de acesso são conhecidos e centrados no usuário, então uma tabela só reduz custo e simplifica transações. O preço é modelagem mais cuidadosa a cada funcionalidade nova.
+- **Sem framework de bot:** o roteamento de comandos é próprio. Para um webhook serverless, isso evita dependência pesada e deixa o controle de validação e idempotência explícito no código.
+- **Webhook em vez de polling:** a Lambda só executa quando há mensagem; nada fica rodando (e custando) ocioso.
+- **Código privado durante o piloto:** o bot trata dados financeiros de pessoas reais. Esta vitrine pública mostra arquitetura, decisões e números do projeto.
+- **IaC ainda não é a fonte da verdade:** o template SAM cobre staging e a produção é operada manualmente com rollback documentado. É a principal dívida técnica conhecida — fechar esse ciclo é o próximo passo de infraestrutura.
 
-## Próximos passos
+## Limitações conhecidas e próximos passos
 
-- Concluir a modularização do código.
-- Ampliar o piloto por convite.
-- Publicar aqui evidências da CI e do relatório de cobertura de testes.
+- Publicar evidências visuais (prints/GIF com dados fictícios) e da CI/cobertura neste showcase.
+- Subir o staging pelo SAM e aproximar o template da produção, reduzindo risco de drift.
+- Tipagem gradual no código Python, com checagem na CI.
+- Logs estruturados em JSON com correlação por atualização, substituindo os logs atuais.
+- Quebrar o roteador de comandos em handlers menores, por comando.
 
----
+## Sobre o desenvolvimento
 
-**Eduardo Souza** · [Souzas Dev](https://github.com/Souzas-Dev) · [LinkedIn](https://www.linkedin.com/in/eduardosouza-dev/)
+Projeto desenvolvido por José Eduardo de Souza (Edu), desenvolvedor júnior em transição para a área de Cloud, com apoio de IA no desenvolvimento — as decisões de arquitetura, segurança e produto, e a revisão do código, são do autor.
 
-Souzas Dev | Build • Learn • Evolve
+- GitHub: [Souzas-Dev](https://github.com/Souzas-Dev)
+- LinkedIn: [eduardosouza-dev](https://www.linkedin.com/in/eduardosouza-dev)
